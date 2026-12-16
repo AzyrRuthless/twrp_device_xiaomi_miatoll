@@ -25,6 +25,11 @@ on:
           - "4"
           - "8"
           - "12"
+      build_jobs:
+        description: "Optional mka -j override (defaults to nproc - 1)"
+        type: string
+        required: false
+        default: ""
       create_release:
         description: "Publish artifacts to a GitHub Release"
         type: boolean
@@ -107,7 +112,17 @@ jobs:
             /var/lib/docker \
             /usr/local/share/boost \
             /usr/local/share/chromium \
-            /usr/local/graalvm || true
+            /usr/local/graalvm \
+            /usr/share/rust \
+            /home/runner/.rustup \
+            /home/runner/.cargo \
+            /usr/local/lib/node_modules \
+            /usr/local/share/vcpkg \
+            /usr/local/julia* \
+            /opt/containerd \
+            /usr/share/sbt \
+            /usr/share/mysql \
+            /var/cache/apt/archives/* || true
           sudo apt-get clean || true
           echo "=== Disk after cleanup ==="
           df -h
@@ -116,13 +131,13 @@ jobs:
         run: |
           set -euo pipefail
           SWAPFILE=/swapfile
+          SWAP_SIZE=16
           if [ "$(stat -c %d /mnt)" != "$(stat -c %d /)" ]; then
             SWAPFILE=/mnt/swapfile
-          fi
-          SWAP_SIZE=32
-          AVAIL=$(df -BG --output=avail "$(dirname "${SWAPFILE}")" | tail -1 | tr -dc '0-9')
-          if [ "${AVAIL:-0}" -lt 40 ]; then
-            SWAP_SIZE=24
+            AVAIL=$(df -BG --output=avail /mnt | tail -1 | tr -dc '0-9')
+            if [ "${AVAIL:-0}" -ge 30 ]; then
+              SWAP_SIZE=24
+            fi
           fi
 
           sudo swapoff -a || true
@@ -132,19 +147,17 @@ jobs:
           sudo mkswap -q "${SWAPFILE}" >/dev/null
           sudo swapon -p 10 "${SWAPFILE}"
 
-          if sudo modprobe zram 2>/dev/null && [ -e /dev/zram0 ]; then
-            echo 6G | sudo tee /sys/block/zram0/disksize >/dev/null || true
-            sudo mkswap -q /dev/zram0 >/dev/null 2>&1 || true
-            sudo swapon -p 100 /dev/zram0 2>/dev/null || true
-          fi
-
-          sudo sysctl -w vm.swappiness=10 >/dev/null || true
+          sudo sysctl -w vm.swappiness=20 >/dev/null || true
           if [ -e /sys/module/zswap/parameters/enabled ]; then
             echo 1 | sudo tee /sys/module/zswap/parameters/enabled >/dev/null 2>&1 || true
+          fi
+          if [ -e /sys/module/zswap/parameters/max_pool_percent ]; then
+            echo 20 | sudo tee /sys/module/zswap/parameters/max_pool_percent >/dev/null 2>&1 || true
           fi
 
           for p in $(pgrep -f 'Runner\.' || true); do
             echo -1000 | sudo tee "/proc/${p}/oom_score_adj" >/dev/null || true
+            sudo renice -n -5 -p "${p}" >/dev/null 2>&1 || true
           done
           swapon --show
           free -h
@@ -223,6 +236,7 @@ jobs:
 
           rm -rf "${TWRP_DIR}/.repo"
           df -h "${TWRP_DIR}"
+          du -sh "${TWRP_DIR}"/* 2>/dev/null | sort -hr | head -n 12 || true
 
       - name: Stage device tree and clone twrp.dependencies
         env:
@@ -272,33 +286,42 @@ jobs:
               print(f"WARN: {p} not found; skipping Soong GOMEMLIMIT patch")
               sys.exit(0)
           src = p.read_text(encoding="utf-8")
-          if "GOMEMLIMIT" in src:
-              print("Soong already passes GOMEMLIMIT")
+          if "GOMAXPROCS" in src:
+              print("Soong already passes GOMAXPROCS")
               sys.exit(0)
           anchor = "\tinvocationEnv := make(map[string]string)\n"
           if src.count(anchor) != 1:
-              print("WARN: Soong anchor changed upstream; skipping optional GOMEMLIMIT patch")
+              print("WARN: Soong anchor changed upstream; skipping optional Soong memory patch")
               sys.exit(0)
           patch = (
               anchor
-              + '\tfor _, k := range []string{"GOMEMLIMIT", "GOGC", "GOMAXPROCS"} {\n'
+              + '\tfor _, k := range []string{"GOGC", "GOMAXPROCS"} {\n'
               + '\t\tif v := os.Getenv(k); v != "" {\n'
               + "\t\t\tinvocationEnv[k] = v\n"
               + "\t\t}\n"
               + "\t}\n"
+              + '\tif v := os.Getenv("GOMEMLIMIT"); v != "" && os.Getenv("SOONG_GOMEMLIMIT") == "" {\n'
+              + '\t\tinvocationEnv["GOMEMLIMIT"] = v\n'
+              + "\t}\n"
           )
           p.write_text(src.replace(anchor, patch), encoding="utf-8")
-          print("Patched Soong invocationEnv for GOMEMLIMIT/GOGC/GOMAXPROCS")
+          print("Patched Soong invocationEnv for GOGC/GOMAXPROCS (and GOMEMLIMIT fallback)")
           EOF
 
       - name: Build TWRP recovery image
         env:
           TWRP_DIR: ${{ steps.ws.outputs.twrp_dir }}
           INPUT_DEVICE_VERSION: ${{ inputs.device_version || 'Kinesis-r8.2' }}
+          INPUT_BUILD_JOBS: ${{ inputs.build_jobs || '' }}
         run: |
           set -eo pipefail
           cd "${TWRP_DIR}"
           mkdir -p "${TWRP_DIR}/out/ccache-twrp"
+
+          for p in $(pgrep -f 'Runner\.' || true); do
+            echo -1000 | sudo tee "/proc/${p}/oom_score_adj" >/dev/null 2>&1 || true
+            sudo renice -n -5 -p "${p}" >/dev/null 2>&1 || true
+          done
 
           if [[ -n "${INPUT_DEVICE_VERSION}" && "${INPUT_DEVICE_VERSION}" != "Kinesis-r8.2" ]]; then
             sed -i -E "s|^TW_DEVICE_VERSION[[:space:]]*:=.*|TW_DEVICE_VERSION := ${INPUT_DEVICE_VERSION}|" \
@@ -312,21 +335,50 @@ jobs:
           export CCACHE_EXEC="$(command -v ccache)"
           export CCACHE_DIR="${TWRP_DIR}/out/ccache-twrp"
           export CCACHE_COMPRESS=1
-          export CCACHE_MAXSIZE=3000M
+          export CCACHE_MAXSIZE=2000M
           TWRP_CLANG="$(find "${TWRP_DIR}/prebuilts/clang/host/linux-x86" -maxdepth 3 -path "*/bin/clang" -type f -executable 2>/dev/null | sort | tail -n1 || true)"
           if [[ -n "${TWRP_CLANG}" ]]; then
             export CCACHE_COMPILERCHECK="string:$("${TWRP_CLANG}" --version | head -n1)"
           fi
 
-          export _JAVA_OPTIONS="-Xmx4g"
-          export GOMEMLIMIT="11GiB"
+          export _JAVA_OPTIONS="-Xmx3g"
+          export SOONG_GOMEMLIMIT="8GiB"
+          export GOMEMLIMIT="8GiB"
           export GOGC="50"
           export GOMAXPROCS="2"
+
+          NPROC="$(nproc)"
+          if [[ -n "${INPUT_BUILD_JOBS}" && "${INPUT_BUILD_JOBS}" =~ ^[0-9]+$ && "${INPUT_BUILD_JOBS}" -ge 1 ]]; then
+            BUILD_JOBS="${INPUT_BUILD_JOBS}"
+          elif [[ "${NPROC}" -gt 2 ]]; then
+            BUILD_JOBS=$((NPROC - 1))
+          else
+            BUILD_JOBS="${NPROC}"
+          fi
+          echo "Building with -j${BUILD_JOBS} (nproc=${NPROC}), SOONG_GOMEMLIMIT=${SOONG_GOMEMLIMIT}"
+
+          MON_PID=""
+          trap 'if [[ -n "${MON_PID}" ]]; then kill "${MON_PID}" 2>/dev/null || true; wait "${MON_PID}" 2>/dev/null || true; fi' EXIT
+          (
+            while true; do
+              sleep 120
+              echo "[heartbeat $(date -u +%H:%M:%S)] $(df -h / | awk 'NR==2 {print "disk_avail=" $4 " (" $5 ")"}') $(free -h | awk '/^Mem:/ {print "mem=" $3 "/" $2 " avail=" $7} /^Swap:/ {print "swap=" $3 "/" $2}')"
+            done
+          ) </dev/null &
+          MON_PID=$!
 
           set +u
           source build/envsetup.sh
           lunch twrp_miatoll-bp2a-eng || lunch twrp_miatoll
-          mka -j"$(nproc)" adbd recoveryimage 2>&1 | tee "${GITHUB_WORKSPACE}/build.log"
+          renice -n 10 -p "$$" >/dev/null 2>&1 || true
+          ionice -c 2 -n 7 -p "$$" >/dev/null 2>&1 || true
+          mka -j"${BUILD_JOBS}" adbd recoveryimage 2>&1 | tee "${GITHUB_WORKSPACE}/build.log"
+
+          kill "${MON_PID}" 2>/dev/null || true
+          wait "${MON_PID}" 2>/dev/null || true
+          MON_PID=""
+          df -h "${TWRP_DIR}"
+          free -h
 
       - name: Collect artifacts and checksums
         id: pkg
