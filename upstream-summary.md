@@ -1,0 +1,5 @@
+- `TWRP-Test/android_bootable_recovery@twrp-16.0`: `06dee256`
+- `TWRP-Test/android_external_lvgl@twrp-16.0`: `992dd52f`
+- `TWRP-Test/android_vendor_twrp@twrp-16.0`: `4c507057`
+- `TWRP-Test/platform_manifest_twrp_aosp@twrp-16.0`: `814b5531`
+- Total tracked upstream repos: 36
