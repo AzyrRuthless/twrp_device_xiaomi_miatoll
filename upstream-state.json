@@ -1,6 +1,6 @@
 {
-  "built_at": "20261221-0634",
-  "device_commit": "2277cec",
+  "built_at": "20270101-1108",
+  "device_commit": "80ebc32",
   "flavor": "twrp",
   "manifest_branch": "twrp-16.0",
   "repos": {
